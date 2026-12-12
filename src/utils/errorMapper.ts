@@ -82,6 +82,11 @@ export function mapHttpStatusToMcpError(
       break;
   }
 
+  // Zipline explains itself in a JSON "error" field ("E1009: file with the
+  // same name already exists"); keep that, never a raw HTML page.
+  const detail = ziplineErrorText(responseBody);
+  if (detail) message += `: ${detail}`;
+
   const resolutionGuidance = getResolutionGuidance(httpStatus);
 
   return new ZiplineError(
@@ -91,4 +96,14 @@ export function mapHttpStatusToMcpError(
     responseBody,
     resolutionGuidance
   );
+}
+
+function ziplineErrorText(body?: string): string {
+  if (!body) return '';
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown };
+    return typeof parsed.error === 'string' ? parsed.error.slice(0, 300) : '';
+  } catch {
+    return '';
+  }
 }

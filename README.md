@@ -96,6 +96,7 @@ mcpServers:
 - `environment.ALLOWED_EXTENSIONS`: **Override the list of allowed file extensions for upload and validation.** Provide a comma-separated list (e.g., `.txt,.md,.pdf,.docx`). If set, this will replace the default list of allowed extensions. Useful for restricting or expanding supported file types in your deployment.
 - `environment.ZIPLINE_ALLOWED_ROOTS`: **Directories `upload_file_to_zipline` and `validate_file` may read.** Comma-separated absolute paths (for example `/home/me/uploads,/var/zipline/inbox`). Each path is resolved with `realpath`, and so is the file. A symlink is accepted only when its target stays inside one of these directories. An entry that does not exist is ignored and written to the server log; it does not add any readable path. When unset, the only allowed directory is the home directory of the user running the server.
 - `environment.ZIPLINE_UPLOAD_ENDPOINT`: Base URL that callers use in the commands from `create_upload_link`. Set it when this server reaches Zipline through an address other machines cannot use (for example a Docker network name). Defaults to `ZIPLINE_ENDPOINT`.
+- `environment.ZIPLINE_PUBLIC_URL`: Base URL of the links the tools return. Defaults to the first domain in Zipline's public server info (`/api/server/public`), else `ZIPLINE_ENDPOINT`.
 
 #### Security Best Practices
 
@@ -349,14 +350,29 @@ curl -sS -F "file=@/home/me/photo.png" -H "x-zipline-folder: <folderId>" "https:
 curl.exe -sS -F "file=@C:\Users\me\photo.png" -H "x-zipline-folder: <folderId>" "https://zipline.example.com/api/upload"
 ```
 
-The reply is Zipline's JSON with the file URLs. Repeat `-F "file=@..."` for more files. Then call `close_upload_link` with the `folderId`: it stops uploads, moves the files to the folder you chose (or no folder), marks them as yours and deletes the temporary folder.
+The reply is Zipline's JSON with the public file URLs. Put every file in that one command (one `-F "file=@..."` each). The link closes by itself about 30 seconds after the files arrive: it stops uploads, moves the files to the folder you chose (or no folder), marks them as yours and deletes the temporary folder. `close_upload_link` does the same at once. For uploads spread over several commands, pass `autoClose: false` and close it yourself.
 
 - The command never contains the API token. The folder ID is the only key, and it stops working when the link closes.
-- Links close by themselves after `minutes` (default 15, max 120). The expiry is part of the folder name, so a restarted server closes expired links on startup.
+- Links close at the latest after `minutes` (default 15, max 120). The expiry is part of the folder name, so a restarted server closes expired links on startup.
 - `close_upload_link` refuses any folder it did not create.
-- Options: `folder` (target folder), `format`, `deletesAt`. Set a password or view limit afterwards with `update_user_file`.
+- Options: `folder` (name or ID; a new name is created), `name` (custom URL, one file), `format`, `deletesAt`. Set a password or view limit afterwards with `update_user_file`.
 
-**Base64 content (small files, clients without a shell).** `upload_file_to_zipline` also takes `content` (standard base64) plus `filename` instead of `filePath`. The bytes go through the same checks as a path upload (extension, content type, secret scan, size). Base64 is about 4/3 of the file size and counts against the model's context unless your client sends it for you, so prefer upload links for anything large.
+**Text or base64 content (clients without a shell).** `upload_file_to_zipline` also takes `text` (plain UTF-8, for notes, code or logs) or `content` (standard base64) plus `filename` instead of `filePath`. The bytes go through the same checks as a path upload (extension, content type, secret scan, size). Base64 is about 4/3 of the file size and counts against the model's context unless your client sends it for you, so prefer upload links for anything large.
+
+### Readable, permanent URLs
+
+Uploads get random names by default. To choose the URL:
+
+- `name` on `upload_file_to_zipline` or `create_upload_link`: `team-logo` becomes `/u/team-logo.png`. Letters, digits, `.`, `-`, `_`. Zipline refuses a name that is taken; nothing is overwritten.
+- `format: "name"` keeps the original file names.
+- `update_user_file` with `name` renames an existing file.
+- `shorten_url` creates a short redirect link, with `vanity` for a readable one (`/go/team-docs` with Zipline's default route).
+
+All tools return links on Zipline's own domain (see `ZIPLINE_PUBLIC_URL`). `get_user_file` also shows the API endpoint link for scripts.
+
+### Prompt and instructions
+
+The server sends MCP `instructions` that tell a client which tool fits which job, and offers the prompt `upload_files` (paths, optional folder and name). Clients that show MCP prompts list it as a command that walks the agent through an upload link.
 
 ### Available Tools
 

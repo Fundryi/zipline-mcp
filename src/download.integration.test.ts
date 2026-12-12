@@ -10,6 +10,7 @@ vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => {
     registerToolMock.mockImplementation(() => {});
     return {
       registerTool: registerToolMock,
+      registerPrompt: vi.fn(),
       connect: vi.fn(),
     };
   });

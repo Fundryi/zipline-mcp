@@ -33,6 +33,8 @@ export interface UploadOptions {
   password?: string | undefined;
   maxViews?: number | undefined;
   folder?: string | undefined;
+  /** Custom stored file name without extension (x-zipline-filename). */
+  customName?: string | undefined;
 }
 
 export interface ZiplineUploadResponse {
@@ -87,6 +89,7 @@ export async function uploadFile(opts: UploadOptions): Promise<string> {
     password,
     maxViews,
     folder,
+    customName,
   } = opts;
 
   if (!endpoint) throw new Error('endpoint is required');
@@ -147,6 +150,8 @@ export async function uploadFile(opts: UploadOptions): Promise<string> {
     if (folder !== undefined) headers['x-zipline-folder'] = folder;
     if (originalName !== undefined)
       headers['x-zipline-original-name'] = originalName;
+    if (customName !== undefined)
+      headers['x-zipline-filename'] = encodeURIComponent(customName);
 
     const res = await fetch(`${endpoint}/api/upload`, {
       method: 'POST',

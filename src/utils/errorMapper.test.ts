@@ -262,3 +262,19 @@ describe('errorMapper', () => {
     });
   });
 });
+
+describe('Zipline error text', () => {
+  it('appends the JSON error message, never an HTML page', () => {
+    expect(
+      mapHttpStatusToMcpError(
+        400,
+        '{"error":"E1009: file with the same name already exists","code":1009}'
+      ).message
+    ).toBe(
+      'Internal Zipline error (HTTP 400): E1009: file with the same name already exists'
+    );
+    expect(mapHttpStatusToMcpError(404, '<html>Not found</html>').message).toBe(
+      'Resource not found'
+    );
+  });
+});

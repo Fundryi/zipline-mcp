@@ -56,6 +56,14 @@ import {
 import { McpErrorCode, mapHttpStatusToMcpError } from './utils/errorMapper.js';
 import { isMainModule } from './utils/isMain.js';
 import {
+  customFileName,
+  getPublicBase,
+  resolveFolderId,
+  shortenUrl,
+  toEndpointUrl,
+  toPublicUrl,
+} from './ziplineApi.js';
+import {
   createUploadLink,
   closeUploadLink,
   sweepExpiredUploadLinks,
@@ -95,6 +103,15 @@ const ZIPLINE_TOKEN = process.env.ZIPLINE_TOKEN;
 const ZIPLINE_ENDPOINT =
   process.env.ZIPLINE_ENDPOINT || 'http://localhost:3000';
 
+const ziplineAuth = () => ({
+  endpoint: ZIPLINE_ENDPOINT,
+  token: ZIPLINE_TOKEN ?? '',
+});
+
+/** Public link for a Zipline URL (relative or on the API endpoint). */
+const publicUrl = async (url: string) =>
+  toPublicUrl(url, ZIPLINE_ENDPOINT, await getPublicBase(ZIPLINE_ENDPOINT));
+
 /**
  * Maximum allowed file size for upload (in bytes).
  * Configurable via ZIPLINE_MAX_FILE_SIZE environment variable.
@@ -116,10 +133,19 @@ if (!ZIPLINE_TOKEN) {
 }
 
 export const RELEASE_VERSION = '1.7.0';
-const server = new McpServer({
-  name: 'zipline-upload-server',
-  version: RELEASE_VERSION,
-});
+const server = new McpServer(
+  {
+    name: 'zipline-upload-server',
+    version: RELEASE_VERSION,
+  },
+  {
+    instructions:
+      'Zipline file host. Share a file that is on YOUR machine (not this server): call create_upload_link, run the returned curl command on your machine with all files in one command, and use the URLs curl prints; the link closes by itself. ' +
+      'Small text or notes: upload_file_to_zipline with text + filename. Small binary without a shell: content (base64) + filename. ' +
+      'Readable permanent URLs: name on upload_file_to_zipline or create_upload_link, rename later with update_user_file name, short redirect links with shorten_url (vanity). ' +
+      'Folders can be given by name. Edit and delete only when the user asks for that change.',
+  }
+);
 
 // Helper function to validate URLs (HTTP/HTTPS only)
 function isValidUrl(string: string): boolean {
@@ -259,16 +285,30 @@ export const uploadFileInputSchema = {
     .describe(
       'Optional: the file bytes as standard base64, for a file on a disk this server cannot see. Requires filename. Prefer create_upload_link for large files.'
     ),
+  text: z
+    .string()
+    .optional()
+    .describe(
+      'Optional: plain text to upload as a file (notes, code, logs, markdown), no base64 needed. Requires filename, e.g. notes.md.'
+    ),
   filename: z
     .string()
     .optional()
     .describe(
-      'Required with content: the file name with extension, e.g. photo.png.'
+      'Required with content or text: the file name with extension, e.g. photo.png.'
+    ),
+  name: z
+    .string()
+    .optional()
+    .describe(
+      'Optional: custom permanent URL name instead of a random one, e.g. "team-logo" gives /u/team-logo.png. Letters, digits, ".", "-", "_". Fails if the name is taken.'
     ),
   format: z
     .enum(ALLOWED_FORMATS)
     .optional()
-    .describe('Optional: Filename format (default: random)'),
+    .describe(
+      'Optional: Filename format (default: random). "name" keeps the original file name.'
+    ),
   deletesAt: z
     .string()
     .optional()
@@ -293,7 +333,7 @@ export const uploadFileInputSchema = {
     .string()
     .optional()
     .describe(
-      'Optional: Target folder ID (alphanumeric, hyphens, underscores allowed; must exist; default: no folder)'
+      'Optional: Target folder, by name or ID. A name that does not exist yet is created (default: no folder).'
     ),
   originalName: z
     .string()
@@ -561,7 +601,9 @@ server.registerTool(
   async (args) => {
     const {
       content,
+      text,
       filename,
+      name,
       format = 'random',
       deletesAt,
       password,
@@ -573,23 +615,33 @@ server.registerTool(
     let tempDir: string | undefined;
     try {
       let realPath: string;
-      if (content !== undefined) {
+      if (content !== undefined || text !== undefined) {
+        if (content !== undefined && text !== undefined)
+          throw new Error('Pass either content or text, not both.');
         if (args.filePath)
-          throw new Error('Pass either filePath or content, not both.');
+          throw new Error('Pass either filePath or content/text, not both.');
         if (!filename || validateFilename(filename))
           throw new Error(
             'content needs filename: a plain file name with extension, e.g. photo.png'
           );
-        const base64 = content.replace(/\s+/g, '');
-        if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64))
-          throw new Error('content must be standard base64 (A-Z a-z 0-9 + /).');
+        let bytes: Buffer;
+        if (content !== undefined) {
+          const base64 = content.replace(/\s+/g, '');
+          if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64))
+            throw new Error(
+              'content must be standard base64 (A-Z a-z 0-9 + /).'
+            );
+          bytes = Buffer.from(base64, 'base64');
+        } else {
+          bytes = Buffer.from(text ?? '', 'utf8');
+        }
         // The server wrote this file itself, so it skips the allowed-roots check;
         // every content check below still runs on it.
         tempDir = await fs.mkdtemp(
           path.join(await ensureUserSandbox(), 'upload-')
         );
         realPath = path.join(tempDir, filename);
-        await fs.writeFile(realPath, Buffer.from(base64, 'base64'));
+        await fs.writeFile(realPath, bytes);
       } else if (args.filePath) {
         realPath = await resolveAllowedReadPath(args.filePath);
       } else {
@@ -644,19 +696,21 @@ server.registerTool(
 
         if (password !== undefined) opts.password = password;
         if (maxViews !== undefined) opts.maxViews = maxViews;
-        if (folder !== undefined) opts.folder = folder;
+        if (folder !== undefined)
+          opts.folder = await resolveFolderId(ziplineAuth(), folder);
         if (deletesAt !== undefined) opts.deletesAt = deletesAt;
         if (originalName !== undefined) opts.originalName = originalName;
+        if (name !== undefined) opts.customName = customFileName(name, fileExt);
 
         const url = await uploadFile(opts);
         if (!isValidUrl(url)) throw new Error(`Invalid URL returned: ${url}`);
         fileListCache.invalidate();
         const formattedSize = formatFileSize(fileSize);
         const fileName = path.basename(filePath);
-        let text = `✅ FILE UPLOADED SUCCESSFULLY!\n\n📁 File: ${fileName}\n📊 Size: ${formattedSize}\n🏷️  Format: ${format}\n🔗 DOWNLOAD URL: ${url}`;
+        let message = `✅ FILE UPLOADED SUCCESSFULLY!\n\n📁 File: ${fileName}\n📊 Size: ${formattedSize}\n🏷️  Format: ${name !== undefined ? 'custom name' : format}\n🔗 DOWNLOAD URL: ${url}`;
         if (fileExt === '.md')
-          text += `\n🔗 VIEW URL: ${url.replace('/u/', '/view/')}`;
-        return { content: [{ type: 'text', text }] };
+          message += `\n🔗 VIEW URL: ${url.replace('/u/', '/view/')}`;
+        return { content: [{ type: 'text', text: message }] };
       } finally {
         clearStagedContent(stagedFile);
       }
@@ -1164,10 +1218,11 @@ server.registerTool(
 
       const cachedResult = fileListCache.get(cacheKey);
       if (cachedResult) {
+        const base = await getPublicBase(ZIPLINE_ENDPOINT);
         const list = cachedResult.page
           .map(
             (f, i) =>
-              `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}\n   🔗 URL: ${f.url}`
+              `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}\n   🔗 URL: ${toPublicUrl(f.url, ZIPLINE_ENDPOINT, base)}`
           )
           .join('\n\n');
         return {
@@ -1188,10 +1243,11 @@ server.registerTool(
 
       fileListCache.set(cacheKey, result);
 
+      const base = await getPublicBase(ZIPLINE_ENDPOINT);
       const list = result.page
         .map(
           (f, i) =>
-            `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}\n   🔗 URL: ${f.url}`
+            `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}\n   🔗 URL: ${toPublicUrl(f.url, ZIPLINE_ENDPOINT, base)}`
         )
         .join('\n\n');
       return {
@@ -1238,7 +1294,7 @@ server.registerTool(
         content: [
           {
             type: 'text',
-            text: `📁 FILE INFORMATION\n\n📁 ${file.name}\n🆔 ID: ${file.id}\n🔗 URL: ${file.url}`,
+            text: `📁 FILE INFORMATION\n\n📁 ${file.name}\n🆔 ID: ${file.id}\n🔗 URL: ${await publicUrl(file.url)}\n🏠 LAN URL (scripts, no Cloudflare check): ${toEndpointUrl(file.url, ZIPLINE_ENDPOINT, await getPublicBase(ZIPLINE_ENDPOINT))}`,
           },
         ],
       };
@@ -1936,11 +1992,6 @@ server.registerTool(
 
 // --- Upload links ---
 
-const linkAuth = () => ({
-  endpoint: ZIPLINE_ENDPOINT,
-  token: ZIPLINE_TOKEN,
-});
-
 const linkError = (action: string, error: unknown) => ({
   content: [
     {
@@ -1958,10 +2009,11 @@ server.registerTool(
   {
     title: 'Create Upload Link',
     description:
-      'Upload files that sit on another machine (your PC, another host) straight to Zipline: no API token, no base64, any size Zipline accepts. ' +
-      'Returns a curl command for a temporary upload folder. Run it on the machine that has the file, with the real path; repeat -F "file=@..." for more files. ' +
-      "curl's JSON reply holds each file's URL. Then call close_upload_link with the folderId: it moves the files to their folder and removes the temporary one. " +
-      `Links close by themselves after the given minutes (default ${DEFAULT_LINK_MINUTES}).`,
+      'Upload files that sit on another machine (your PC, another host) straight to Zipline: no API token, no base64, any type, any size Zipline accepts. ' +
+      'Returns a curl command for a temporary upload folder. Run it on the machine that has the files, with the real paths, all files in ONE command (one -F "file=@..." each). ' +
+      "curl's JSON reply holds each file's public URL. " +
+      'The link closes by itself about 30 s after the files arrive and moves them to their folder; close_upload_link closes it at once. ' +
+      'For a custom permanent URL pass name (one file per link), or format "name" to keep the original file names.',
     inputSchema: {
       minutes: z
         .number()
@@ -1970,40 +2022,62 @@ server.registerTool(
         .max(MAX_LINK_MINUTES)
         .optional()
         .describe(
-          `Optional: minutes the link accepts uploads (default ${DEFAULT_LINK_MINUTES}, max ${MAX_LINK_MINUTES}).`
+          `Optional: minutes the link accepts uploads at most (default ${DEFAULT_LINK_MINUTES}, max ${MAX_LINK_MINUTES}).`
         ),
       folder: z
         .string()
         .optional()
         .describe(
-          'Optional: folder ID the files move to when the link closes (default: no folder).'
+          'Optional: folder for the files, by name or ID; a new name is created (default: no folder).'
+        ),
+      name: z
+        .string()
+        .optional()
+        .describe(
+          'Optional: custom permanent URL name for the ONE file of this link, without extension, e.g. "team-logo" gives /u/team-logo.png. Fails if taken.'
         ),
       format: z
         .enum(ALLOWED_FORMATS)
         .optional()
-        .describe('Optional: Filename format (default: server setting)'),
+        .describe(
+          'Optional: file name format (default: server setting). "name" keeps the original file names.'
+        ),
       deletesAt: z
         .string()
         .optional()
         .describe(
           'Optional: File expiration, e.g. "1d", "2h", "date=2030-12-31T23:59:59Z" (default: never).'
         ),
+      autoClose: z
+        .boolean()
+        .optional()
+        .describe(
+          'Optional: close about 30 s after the files arrive (default true). Set false to upload in several separate commands; then call close_upload_link.'
+        ),
     },
   },
-  async ({ minutes, folder, format, deletesAt }) => {
+  async ({ minutes, folder, name, format, deletesAt, autoClose }) => {
     try {
-      const link = await createUploadLink(linkAuth(), {
+      const link = await createUploadLink(ziplineAuth(), {
         ...(minutes !== undefined && { minutes }),
-        ...(folder !== undefined && { targetFolder: folder }),
+        ...(folder !== undefined && {
+          targetFolder: await resolveFolderId(ziplineAuth(), folder),
+        }),
+        ...(name !== undefined && { name }),
         ...(format !== undefined && {
           format: normalizeFormat(format) as string,
         }),
         ...(deletesAt !== undefined && { deletesAt }),
+        ...(autoClose !== undefined && { autoClose }),
         ...(process.env.ZIPLINE_UPLOAD_ENDPOINT && {
           publicEndpoint: process.env.ZIPLINE_UPLOAD_ENDPOINT,
         }),
       });
       const commands = uploadCommands(link);
+      const closing =
+        autoClose === false
+          ? `When done, call close_upload_link with folderId ${link.folderId}.`
+          : `It closes by itself about 30 s after the files arrive (or call close_upload_link with folderId ${link.folderId}).`;
       return {
         content: [
           {
@@ -2013,8 +2087,8 @@ server.registerTool(
               `🆔 folderId: ${link.folderId}\n\n` +
               `Linux/macOS:\n${commands.posix}\n\n` +
               `Windows (PowerShell or cmd):\n${commands.windows}\n\n` +
-              'Replace the path with the real file. Add another -F "file=@..." per extra file. ' +
-              `When done, call close_upload_link with folderId ${link.folderId}.`,
+              'Replace the path with the real file; put every file in this one command (one -F "file=@..." each). ' +
+              `curl prints the links. ${closing}`,
           },
         ],
       };
@@ -2029,7 +2103,7 @@ server.registerTool(
   {
     title: 'Close Upload Link',
     description:
-      'Close an upload link from create_upload_link: stop uploads, move the received files to their folder (or no folder) and delete the temporary folder. Lists the files that arrived.',
+      'Close an upload link from create_upload_link now: stop uploads, move the received files to their folder (or no folder) and delete the temporary folder. Lists the files that arrived. Links also close by themselves.',
     inputSchema: {
       folderId: z
         .string()
@@ -2038,14 +2112,16 @@ server.registerTool(
   },
   async ({ folderId }) => {
     try {
-      const closed = await closeUploadLink(linkAuth(), folderId);
+      const closed = await closeUploadLink(ziplineAuth(), folderId);
       fileListCache.invalidate();
-      const list = closed.files
-        .map(
-          (f, i) =>
-            `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}${f.url ? `\n   🔗 URL: ${f.url}` : ''}`
+      const list = (
+        await Promise.all(
+          closed.files.map(
+            async (f, i) =>
+              `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}${f.url ? `\n   🔗 URL: ${await publicUrl(f.url)}` : ''}`
+          )
         )
-        .join('\n');
+      ).join('\n');
       return {
         content: [
           {
@@ -2063,6 +2139,96 @@ server.registerTool(
   }
 );
 
+// --- Short links ---
+
+server.registerTool(
+  'shorten_url',
+  {
+    title: 'Shorten URL',
+    description:
+      'Create a short link on the Zipline server that redirects to any URL, e.g. a Zipline file or an outside page. With vanity it becomes a readable permanent link such as <domain>/go/team-docs. Fails if the vanity is taken.',
+    inputSchema: {
+      destination: z
+        .string()
+        .describe('The full http(s) URL the short link redirects to.'),
+      vanity: z
+        .string()
+        .optional()
+        .describe(
+          'Optional: readable link name (letters, digits, ".", "-", "_"); default: random code.'
+        ),
+      maxViews: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe('Optional: disable the link after this many views.'),
+      password: z
+        .string()
+        .optional()
+        .describe('Optional: password needed to follow the link.'),
+    },
+  },
+  async ({ destination, vanity, maxViews, password }) => {
+    try {
+      const short = await shortenUrl(ziplineAuth(), destination, {
+        ...(vanity !== undefined && { vanity }),
+        ...(maxViews !== undefined && { maxViews }),
+        ...(password !== undefined && { password }),
+      });
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `✅ SHORT LINK CREATED\n\n🔗 ${short.url}\n➡️  ${destination}\n🆔 ID: ${short.id}`,
+          },
+        ],
+      };
+    } catch (error) {
+      return linkError('SHORTEN URL', error);
+    }
+  }
+);
+
+// --- Prompt: the upload recipe as a slash command ---
+
+server.registerPrompt(
+  'upload_files',
+  {
+    title: 'Upload files to Zipline',
+    description:
+      'Upload files from this machine to Zipline and return their links.',
+    argsSchema: {
+      files: z
+        .string()
+        .describe('File paths on this machine, comma or newline separated.'),
+      folder: z.string().optional().describe('Optional: folder name.'),
+      name: z
+        .string()
+        .optional()
+        .describe('Optional: custom URL name (single file only).'),
+    },
+  },
+  ({ files, folder, name }) => ({
+    messages: [
+      {
+        role: 'user' as const,
+        content: {
+          type: 'text' as const,
+          text:
+            `Upload these files to Zipline: ${files}\n\n` +
+            `1. Call the Zipline tool create_upload_link` +
+            (folder ? ` with folder "${folder}"` : '') +
+            (name ? ` and name "${name}"` : '') +
+            '.\n' +
+            '2. Run the returned command for this OS here, with one -F "file=@<path>" per file, all files in that one command.\n' +
+            "3. Reply with each file's public URL from curl's JSON reply. The link closes by itself.",
+        },
+      },
+    ],
+  })
+);
+
 // --- Main ---
 
 async function main() {
@@ -2077,13 +2243,17 @@ async function main() {
     );
   }
 
-  // Links whose timer died with an earlier process close here.
-  sweepExpiredUploadLinks(linkAuth()).catch((error) =>
-    console.error(
-      '⚠️ Upload link sweep failed (server will continue):',
-      error instanceof Error ? error.message : 'Unknown error'
-    )
-  );
+  // Links whose timer died with another or an earlier process close here:
+  // once at start, then every 5 minutes while this server runs.
+  const sweep = () =>
+    sweepExpiredUploadLinks(ziplineAuth()).catch((error) =>
+      console.error(
+        '⚠️ Upload link sweep failed (server will continue):',
+        error instanceof Error ? error.message : 'Unknown error'
+      )
+    );
+  void sweep();
+  setInterval(() => void sweep(), 5 * 60_000).unref();
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

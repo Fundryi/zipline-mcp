@@ -17,6 +17,7 @@ import { Dirent } from 'fs';
 // Define types for the mock
 interface MockServer {
   registerTool: Mock;
+  registerPrompt: Mock;
   connect: Mock;
 }
 
@@ -29,6 +30,7 @@ vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => {
     registerToolMock.mockImplementation(() => {});
     return {
       registerTool: registerToolMock,
+      registerPrompt: vi.fn(),
       connect: vi.fn(),
     };
   });
@@ -47,6 +49,16 @@ vi.mock('./httpClient.js', () => ({
   downloadExternalUrl: vi
     .fn()
     .mockResolvedValue('/home/user/.zipline_tmp/users/hash/downloaded.txt'),
+}));
+
+// Folder names resolve to themselves and links keep the endpoint in tests.
+vi.mock('./ziplineApi.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ziplineApi.js')>()),
+  resolveFolderId: vi.fn((_auth: unknown, folder: string) =>
+    Promise.resolve(folder)
+  ),
+  getPublicBase: vi.fn(() => Promise.resolve('http://localhost:3000')),
+  shortenUrl: vi.fn(),
 }));
 
 // Mock userFiles module
@@ -678,6 +690,29 @@ describe('upload_file_to_zipline tool', () => {
       recursive: true,
       force: true,
     });
+  });
+
+  it('uploads plain text with a custom name', async () => {
+    const tempDir = '/home/user/.zipline_tmp/users/testhash/upload-txt';
+    fsMock.mkdtemp.mockResolvedValue(tempDir);
+    mockFileContent(Buffer.from('# Notes\n'));
+
+    const handler = getToolHandler('upload_file_to_zipline');
+    if (!handler) throw new Error('Handler not found');
+
+    const result = await handler(
+      { text: '# Notes\n', filename: 'notes.md', name: 'team-notes.md' },
+      {}
+    );
+    expect(result.isError).toBeFalsy();
+    expect(fsMock.writeFile).toHaveBeenCalledWith(
+      `${tempDir}/notes.md`,
+      Buffer.from('# Notes\n', 'utf8')
+    );
+    const { uploadFile } = await import('./httpClient.js');
+    expect(uploadFile).toHaveBeenCalledWith(
+      expect.objectContaining({ customName: 'team-notes' })
+    );
   });
 
   it('rejects bad base64, a missing filename, and path plus content', async () => {

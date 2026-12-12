@@ -6,6 +6,7 @@ import {
   parseLinkFolderName,
   sweepExpiredUploadLinks,
   uploadCommands,
+  watchUploadLink,
 } from './uploadLinks.js';
 
 const auth = { endpoint: 'http://zipline.test', token: 'secret-token' };
@@ -36,7 +37,15 @@ function mockApi(responses: Record<string, unknown>) {
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['setTimeout'] });
+  vi.useFakeTimers({
+    toFake: [
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'clearInterval',
+      'Date',
+    ],
+  });
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -118,6 +127,71 @@ describe('createUploadLink', () => {
       'minutes'
     );
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('custom names and auto-close', () => {
+  it('sends a custom file name header and rejects unsafe names', async () => {
+    mockApi({
+      'POST /api/user/folders': { id: 'f3', name: 'x' },
+      'PATCH /api/user/folders/f3': { id: 'f3' },
+    });
+    const link = await createUploadLink(auth, {
+      name: 'team-logo',
+      autoClose: false,
+    });
+    expect(uploadCommands(link).posix).toContain(
+      '-H "x-zipline-filename: team-logo"'
+    );
+    await expect(
+      createUploadLink(auth, { name: 'a"; rm -rf /' })
+    ).rejects.toThrow('name may use');
+  });
+
+  it('closes once files arrived and nothing new came for the quiet time', async () => {
+    const name = linkFolderName(new Date(Date.now() + 600_000));
+    let polls = 0;
+    const calls = mockApi({
+      'GET /api/user/folders/f4': () => {
+        polls++;
+        const files =
+          polls >= 2 ? [{ id: 'a', name: 'a.png', url: '/u/a.png' }] : [];
+        return new Response(JSON.stringify({ id: 'f4', name, files }));
+      },
+      'GET /api/user/folders/f4?noincl=true': { id: 'f4', name },
+      'PATCH /api/user/folders/f4': { id: 'f4' },
+      'PATCH /api/user/files/a': { id: 'a' },
+      'DELETE /api/user/folders/f4': { success: true },
+    });
+
+    watchUploadLink(auth, 'f4', 30_000, 5_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(calls.at(-1)).toMatchObject({ method: 'DELETE' });
+
+    // Stopped: no polling after the close.
+    const count = calls.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(calls.length).toBe(count);
+  });
+
+  it('never closes an empty link and stops when the folder is gone', async () => {
+    let gone = false;
+    const calls = mockApi({
+      'GET /api/user/folders/f5': () =>
+        gone
+          ? new Response('gone', { status: 404 })
+          : new Response(JSON.stringify({ id: 'f5', files: [] })),
+    });
+    watchUploadLink(auth, 'f5', 30_000, 5_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+    gone = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const count = calls.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(calls.length).toBe(count);
   });
 });
 
