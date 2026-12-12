@@ -130,6 +130,7 @@ const fsMock = {
   stat: vi.fn(),
   readdir: vi.fn(),
   mkdir: vi.fn(),
+  mkdtemp: vi.fn(),
   rm: vi.fn(),
   unlink: vi.fn(),
   open: vi.fn(),
@@ -653,6 +654,49 @@ describe('upload_file_to_zipline tool', () => {
       {}
     );
     expect(!result2.isError).toBe(true); // Should succeed since GFYCAT is valid (normalized to random-words)
+  });
+
+  it('uploads base64 content through a temp dir and removes it', async () => {
+    const tempDir = '/home/user/.zipline_tmp/users/testhash/upload-abc';
+    fsMock.mkdtemp.mockResolvedValue(tempDir);
+    mockFileContent(DETECTABLE_PNG);
+
+    const handler = getToolHandler('upload_file_to_zipline');
+    if (!handler) throw new Error('Handler not found');
+
+    const result = await handler(
+      { content: DETECTABLE_PNG.toString('base64'), filename: 'pic.png' },
+      {}
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]?.text).toContain('pic.png');
+    expect(fsMock.writeFile).toHaveBeenCalledWith(
+      `${tempDir}/pic.png`,
+      DETECTABLE_PNG
+    );
+    expect(fsMock.rm).toHaveBeenCalledWith(tempDir, {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  it('rejects bad base64, a missing filename, and path plus content', async () => {
+    const handler = getToolHandler('upload_file_to_zipline');
+    if (!handler) throw new Error('Handler not found');
+
+    const bad = await handler(
+      { content: 'not base64!', filename: 'a.png' },
+      {}
+    );
+    expect(bad.content[0]?.text).toContain('standard base64');
+    const noName = await handler({ content: 'AAAA' }, {});
+    expect(noName.content[0]?.text).toContain('content needs filename');
+    const both = await handler(
+      { filePath: '/x/a.png', content: 'AAAA', filename: 'a.png' },
+      {}
+    );
+    expect(both.content[0]?.text).toContain('not both');
+    expect(fsMock.writeFile).not.toHaveBeenCalled();
   });
 
   it('should handle file not found error', async () => {

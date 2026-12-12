@@ -95,6 +95,7 @@ mcpServers:
 - `environment.ZIPLINE_DISABLE_SANDBOXING`: Disable per-user sandboxing for the tmp_file_manager tool. Set to "true" to disable sandboxing and use the shared `~/.zipline_tmp` directory for all users. Defaults to "false" (sandboxing enabled).
 - `environment.ALLOWED_EXTENSIONS`: **Override the list of allowed file extensions for upload and validation.** Provide a comma-separated list (e.g., `.txt,.md,.pdf,.docx`). If set, this will replace the default list of allowed extensions. Useful for restricting or expanding supported file types in your deployment.
 - `environment.ZIPLINE_ALLOWED_ROOTS`: **Directories `upload_file_to_zipline` and `validate_file` may read.** Comma-separated absolute paths (for example `/home/me/uploads,/var/zipline/inbox`). Each path is resolved with `realpath`, and so is the file. A symlink is accepted only when its target stays inside one of these directories. An entry that does not exist is ignored and written to the server log; it does not add any readable path. When unset, the only allowed directory is the home directory of the user running the server.
+- `environment.ZIPLINE_UPLOAD_ENDPOINT`: Base URL that callers use in the commands from `create_upload_link`. Set it when this server reaches Zipline through an address other machines cannot use (for example a Docker network name). Defaults to `ZIPLINE_ENDPOINT`.
 
 #### Security Best Practices
 
@@ -334,6 +335,28 @@ All headers are validated locally before the upload request is sent to the serve
 #### Backward Compatibility
 
 All enhanced headers are **optional**. Existing code that doesn't use these headers will continue to work exactly as before. The new functionality only activates when you explicitly provide these parameters.
+
+### Uploading files from another machine
+
+An MCP server can only read its own disk. When it runs remotely (in a container, behind an MCP gateway, on another host), a path from your PC means nothing to it. Two ways around that:
+
+**Upload links (recommended, any size).** `create_upload_link` opens a temporary Zipline folder that accepts uploads without the API token, using Zipline's own "allow uploads" folder switch. It returns a ready `curl` command. Run it on the machine that has the file:
+
+```bash
+# Linux/macOS
+curl -sS -F "file=@/home/me/photo.png" -H "x-zipline-folder: <folderId>" "https://zipline.example.com/api/upload"
+# Windows (PowerShell or cmd; curl.exe ships with Windows 10+)
+curl.exe -sS -F "file=@C:\Users\me\photo.png" -H "x-zipline-folder: <folderId>" "https://zipline.example.com/api/upload"
+```
+
+The reply is Zipline's JSON with the file URLs. Repeat `-F "file=@..."` for more files. Then call `close_upload_link` with the `folderId`: it stops uploads, moves the files to the folder you chose (or no folder), marks them as yours and deletes the temporary folder.
+
+- The command never contains the API token. The folder ID is the only key, and it stops working when the link closes.
+- Links close by themselves after `minutes` (default 15, max 120). The expiry is part of the folder name, so a restarted server closes expired links on startup.
+- `close_upload_link` refuses any folder it did not create.
+- Options: `folder` (target folder), `format`, `deletesAt`. Set a password or view limit afterwards with `update_user_file`.
+
+**Base64 content (small files, clients without a shell).** `upload_file_to_zipline` also takes `content` (standard base64) plus `filename` instead of `filePath`. The bytes go through the same checks as a path upload (extension, content type, secret scan, size). Base64 is about 4/3 of the file size and counts against the model's context unless your client sends it for you, so prefer upload links for anything large.
 
 ### Available Tools
 

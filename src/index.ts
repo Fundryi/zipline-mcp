@@ -56,6 +56,14 @@ import {
 import { McpErrorCode, mapHttpStatusToMcpError } from './utils/errorMapper.js';
 import { isMainModule } from './utils/isMain.js';
 import {
+  createUploadLink,
+  closeUploadLink,
+  sweepExpiredUploadLinks,
+  uploadCommands,
+  DEFAULT_LINK_MINUTES,
+  MAX_LINK_MINUTES,
+} from './uploadLinks.js';
+import {
   fileListCache,
   folderListCache,
   folderInfoCache,
@@ -241,7 +249,22 @@ function normalizeFormat(format: string): FormatType | null {
 export const uploadFileInputSchema = {
   filePath: z
     .string()
-    .describe('Path to the file to upload (txt, md, gpx, html, etc.)'),
+    .optional()
+    .describe(
+      'Path to the file on the machine this MCP server runs on. For a file on another machine use create_upload_link, or content + filename.'
+    ),
+  content: z
+    .string()
+    .optional()
+    .describe(
+      'Optional: the file bytes as standard base64, for a file on a disk this server cannot see. Requires filename. Prefer create_upload_link for large files.'
+    ),
+  filename: z
+    .string()
+    .optional()
+    .describe(
+      'Required with content: the file name with extension, e.g. photo.png.'
+    ),
   format: z
     .enum(ALLOWED_FORMATS)
     .optional()
@@ -537,7 +560,8 @@ server.registerTool(
   },
   async (args) => {
     const {
-      filePath,
+      content,
+      filename,
       format = 'random',
       deletesAt,
       password,
@@ -545,8 +569,32 @@ server.registerTool(
       folder,
       originalName,
     } = args;
+    const filePath = args.filePath ?? filename ?? '';
+    let tempDir: string | undefined;
     try {
-      const realPath = await resolveAllowedReadPath(filePath);
+      let realPath: string;
+      if (content !== undefined) {
+        if (args.filePath)
+          throw new Error('Pass either filePath or content, not both.');
+        if (!filename || validateFilename(filename))
+          throw new Error(
+            'content needs filename: a plain file name with extension, e.g. photo.png'
+          );
+        const base64 = content.replace(/\s+/g, '');
+        if (base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64))
+          throw new Error('content must be standard base64 (A-Z a-z 0-9 + /).');
+        // The server wrote this file itself, so it skips the allowed-roots check;
+        // every content check below still runs on it.
+        tempDir = await fs.mkdtemp(
+          path.join(await ensureUserSandbox(), 'upload-')
+        );
+        realPath = path.join(tempDir, filename);
+        await fs.writeFile(realPath, Buffer.from(base64, 'base64'));
+      } else if (args.filePath) {
+        realPath = await resolveAllowedReadPath(args.filePath);
+      } else {
+        throw new Error('Pass filePath, or content + filename.');
+      }
       const normalizedFormat = normalizeFormat(format);
       if (!normalizedFormat) throw new Error(`Invalid format: ${format}`);
 
@@ -639,12 +687,14 @@ server.registerTool(
           {
             type: 'text',
             text: maskSensitiveData(
-              `❌ UPLOAD FAILED!\n\nError Code: ${errorCode}\nError: ${errorDetails}\n\nPossible solutions:\n• Verify the file path is correct\n• Check if the file exists and is accessible\n• Ensure you have permission to read the file\n• Confirm that the file type is supported`
+              `❌ UPLOAD FAILED!\n\nError Code: ${errorCode}\nError: ${errorDetails}\n\nPossible solutions:\n• Verify the file path is correct\n• Check if the file exists and is accessible\n• Ensure you have permission to read the file\n• Confirm that the file type is supported\n• File on another machine? This server only sees its own disk: use create_upload_link, or content + filename`
             ),
           },
         ],
         isError: true,
       };
+    } finally {
+      if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
     }
   }
 );
@@ -1884,6 +1934,135 @@ server.registerTool(
   }
 );
 
+// --- Upload links ---
+
+const linkAuth = () => ({
+  endpoint: ZIPLINE_ENDPOINT,
+  token: ZIPLINE_TOKEN,
+});
+
+const linkError = (action: string, error: unknown) => ({
+  content: [
+    {
+      type: 'text' as const,
+      text: maskSensitiveData(
+        `❌ ${action} FAILED!\n\nError: ${error instanceof Error ? error.message : 'Unknown error'}`
+      ),
+    },
+  ],
+  isError: true,
+});
+
+server.registerTool(
+  'create_upload_link',
+  {
+    title: 'Create Upload Link',
+    description:
+      'Upload files that sit on another machine (your PC, another host) straight to Zipline: no API token, no base64, any size Zipline accepts. ' +
+      'Returns a curl command for a temporary upload folder. Run it on the machine that has the file, with the real path; repeat -F "file=@..." for more files. ' +
+      "curl's JSON reply holds each file's URL. Then call close_upload_link with the folderId: it moves the files to their folder and removes the temporary one. " +
+      `Links close by themselves after the given minutes (default ${DEFAULT_LINK_MINUTES}).`,
+    inputSchema: {
+      minutes: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_LINK_MINUTES)
+        .optional()
+        .describe(
+          `Optional: minutes the link accepts uploads (default ${DEFAULT_LINK_MINUTES}, max ${MAX_LINK_MINUTES}).`
+        ),
+      folder: z
+        .string()
+        .optional()
+        .describe(
+          'Optional: folder ID the files move to when the link closes (default: no folder).'
+        ),
+      format: z
+        .enum(ALLOWED_FORMATS)
+        .optional()
+        .describe('Optional: Filename format (default: server setting)'),
+      deletesAt: z
+        .string()
+        .optional()
+        .describe(
+          'Optional: File expiration, e.g. "1d", "2h", "date=2030-12-31T23:59:59Z" (default: never).'
+        ),
+    },
+  },
+  async ({ minutes, folder, format, deletesAt }) => {
+    try {
+      const link = await createUploadLink(linkAuth(), {
+        ...(minutes !== undefined && { minutes }),
+        ...(folder !== undefined && { targetFolder: folder }),
+        ...(format !== undefined && {
+          format: normalizeFormat(format) as string,
+        }),
+        ...(deletesAt !== undefined && { deletesAt }),
+        ...(process.env.ZIPLINE_UPLOAD_ENDPOINT && {
+          publicEndpoint: process.env.ZIPLINE_UPLOAD_ENDPOINT,
+        }),
+      });
+      const commands = uploadCommands(link);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text:
+              `✅ UPLOAD LINK OPEN until ${link.expiresAt.toISOString()}\n\n` +
+              `🆔 folderId: ${link.folderId}\n\n` +
+              `Linux/macOS:\n${commands.posix}\n\n` +
+              `Windows (PowerShell or cmd):\n${commands.windows}\n\n` +
+              'Replace the path with the real file. Add another -F "file=@..." per extra file. ' +
+              `When done, call close_upload_link with folderId ${link.folderId}.`,
+          },
+        ],
+      };
+    } catch (error) {
+      return linkError('CREATE UPLOAD LINK', error);
+    }
+  }
+);
+
+server.registerTool(
+  'close_upload_link',
+  {
+    title: 'Close Upload Link',
+    description:
+      'Close an upload link from create_upload_link: stop uploads, move the received files to their folder (or no folder) and delete the temporary folder. Lists the files that arrived.',
+    inputSchema: {
+      folderId: z
+        .string()
+        .describe('The folderId returned by create_upload_link.'),
+    },
+  },
+  async ({ folderId }) => {
+    try {
+      const closed = await closeUploadLink(linkAuth(), folderId);
+      fileListCache.invalidate();
+      const list = closed.files
+        .map(
+          (f, i) =>
+            `${i + 1}. ${f.name}\n   🆔 ID: ${f.id}${f.url ? `\n   🔗 URL: ${f.url}` : ''}`
+        )
+        .join('\n');
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text:
+              `✅ UPLOAD LINK CLOSED\n\n` +
+              `Files received: ${closed.files.length}${closed.files.length ? `, moved to ${closed.movedTo ? `folder ${closed.movedTo}` : 'no folder'}` : ''}\n` +
+              (list ? `\n${list}` : ''),
+          },
+        ],
+      };
+    } catch (error) {
+      return linkError('CLOSE UPLOAD LINK', error);
+    }
+  }
+);
+
 // --- Main ---
 
 async function main() {
@@ -1897,6 +2076,14 @@ async function main() {
       error instanceof Error ? error.message : 'Unknown error'
     );
   }
+
+  // Links whose timer died with an earlier process close here.
+  sweepExpiredUploadLinks(linkAuth()).catch((error) =>
+    console.error(
+      '⚠️ Upload link sweep failed (server will continue):',
+      error instanceof Error ? error.message : 'Unknown error'
+    )
+  );
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
