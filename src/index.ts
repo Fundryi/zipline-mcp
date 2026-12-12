@@ -1992,6 +1992,18 @@ server.registerTool(
 
 // --- Upload links ---
 
+/**
+ * When upload commands point at ZIPLINE_UPLOAD_ENDPOINT (say a faster LAN
+ * address), name the API endpoint as the fallback for callers that cannot
+ * reach it.
+ */
+const fallbackNote = (uploadUrl: string) => {
+  const fallback = `${ZIPLINE_ENDPOINT.replace(/\/+$/, '')}/api/upload`;
+  return uploadUrl === fallback
+    ? ''
+    : `\n\nIf ${uploadUrl} does not answer from your machine, run the same command with ${fallback} instead.`;
+};
+
 const linkError = (action: string, error: unknown) => ({
   content: [
     {
@@ -2088,7 +2100,8 @@ server.registerTool(
               `Linux/macOS:\n${commands.posix}\n\n` +
               `Windows (PowerShell or cmd):\n${commands.windows}\n\n` +
               'Replace the path with the real file; put every file in this one command (one -F "file=@..." each). ' +
-              `curl prints the links. ${closing}`,
+              `curl prints the links. ${closing}` +
+              fallbackNote(link.uploadUrl),
           },
         ],
       };

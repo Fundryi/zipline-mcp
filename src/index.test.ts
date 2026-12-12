@@ -61,6 +61,12 @@ vi.mock('./ziplineApi.js', async (importOriginal) => ({
   shortenUrl: vi.fn(),
 }));
 
+// Upload link creation is covered in uploadLinks.test.ts; here only the reply.
+vi.mock('./uploadLinks.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./uploadLinks.js')>()),
+  createUploadLink: vi.fn(),
+}));
+
 // Mock userFiles module
 vi.mock('./userFiles.js', () => ({
   listUserFiles: vi.fn(),
@@ -4838,5 +4844,43 @@ describe('get_usage_stats tool', () => {
       true
     );
     vi.unstubAllGlobals();
+  });
+});
+
+describe('create_upload_link reply', () => {
+  const link = (uploadUrl: string) => ({
+    folderId: 'f1',
+    expiresAt: new Date('2030-01-01T00:00:00Z'),
+    uploadUrl,
+    headers: { 'x-zipline-folder': 'f1' },
+  });
+
+  const run = async (uploadUrl: string) => {
+    vi.resetModules();
+    const { createUploadLink } = await import('./uploadLinks.js');
+    vi.mocked(createUploadLink).mockResolvedValue(link(uploadUrl));
+    const { server } = (await import('./index.js')) as unknown as {
+      server: MockServer;
+    };
+    const calls = server.registerTool.mock.calls as Array<
+      [string, unknown, ToolHandler]
+    >;
+    const handler = calls.find((c) => c[0] === 'create_upload_link')?.[2];
+    if (!handler) throw new Error('Handler not found');
+    const result = await handler({}, {});
+    return result.content[0]?.text ?? '';
+  };
+
+  it('names the API endpoint as fallback when commands use another address', async () => {
+    const text = await run('http://10.0.0.5:3000/api/upload');
+    expect(text).toContain('curl.exe -sS');
+    expect(text).toContain(
+      'run the same command with http://localhost:3000/api/upload instead'
+    );
+  });
+
+  it('adds no fallback when commands already use the API endpoint', async () => {
+    const text = await run('http://localhost:3000/api/upload');
+    expect(text).not.toContain('instead');
   });
 });
