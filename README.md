@@ -370,6 +370,10 @@ Uploads get random names by default. To choose the URL:
 
 All tools return links on Zipline's own domain (see `ZIPLINE_PUBLIC_URL`). `get_user_file` also shows the API endpoint link for scripts.
 
+### Agent Skill
+
+The repo ships an [Agent Skill](https://agentskills.io/) in `skills/zipline-mcp/SKILL.md`: which tool fits which job, the upload-link steps, readable URLs and the safety rules. The server serves it through the MCP [Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get` with SHA-256 digests) and as the resource `skill://zipline-mcp/SKILL.md`, so clients that load skills over MCP pick it up without any local install. A broken or missing `skills/` folder only logs one line; the tools keep working.
+
 ### Prompt and instructions
 
 The server sends MCP `instructions` that tell a client which tool fits which job, and offers the prompt `upload_files` (paths, optional folder and name). Clients that show MCP prompts list it as a command that walks the agent through an upload link.

@@ -55,6 +55,7 @@ import {
 } from './sandboxUtils.js';
 import { McpErrorCode, mapHttpStatusToMcpError } from './utils/errorMapper.js';
 import { isMainModule } from './utils/isMain.js';
+import { attachSkills, loadSkills } from './skills.js';
 import {
   customFileName,
   getPublicBase,
@@ -143,7 +144,8 @@ const server = new McpServer(
       'Zipline file host. Share a file that is on YOUR machine (not this server): call create_upload_link, run the returned curl command on your machine with all files in one command, and use the URLs curl prints; the link closes by itself. ' +
       'Small text or notes: upload_file_to_zipline with text + filename. Small binary without a shell: content (base64) + filename. ' +
       'Readable permanent URLs: name on upload_file_to_zipline or create_upload_link, rename later with update_user_file name, short redirect links with shorten_url (vanity). ' +
-      'Folders can be given by name. Edit and delete only when the user asks for that change.',
+      'Folders can be given by name. Edit and delete only when the user asks for that change. ' +
+      'Full guide: the Agent Skill skill://zipline-mcp/SKILL.md (skills/get, or resources/read).',
   }
 );
 
@@ -2267,6 +2269,16 @@ async function main() {
     );
   void sweep();
   setInterval(() => void sweep(), 5 * 60_000).unref();
+
+  // Skills must be attached before connect: capabilities are fixed then.
+  try {
+    attachSkills(server, await loadSkills());
+  } catch (error) {
+    console.error(
+      '⚠️ Skills not served (server will continue):',
+      error instanceof Error ? error.message : 'Unknown error'
+    );
+  }
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
